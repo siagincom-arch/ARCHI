@@ -1,0 +1,209 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Archi — Счётчик элементов чертежа</title>
+    <meta name="description" content="Автоматический подсчёт конструктивных элементов на архитектурных чертежах с экспортом в Excel">
+    <link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<div class="app">
+    <!-- ═══ Header ═══ -->
+    <header class="header">
+        <div class="header-left">
+            <div class="logo">Archi Counter</div>
+            <div class="header-subtitle">Автоподсчёт элементов чертежа</div>
+        </div>
+        <div class="header-actions">
+            <button class="btn" onclick="App.loadNewImage()">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="m21 15-5-5L5 21"/></svg>
+                Загрузить чертёж
+            </button>
+            <button class="btn btn-primary" onclick="App.runAutoDetect()">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/><line x1="8" y1="11" x2="14" y2="11"/><line x1="11" y1="8" x2="11" y2="14"/></svg>
+                Автоопределение
+            </button>
+            <button class="btn btn-success" onclick="App.exportExcel()">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="12" y1="18" x2="12" y2="12"/><line x1="9" y1="15" x2="15" y2="15"/></svg>
+                Экспорт в Excel
+            </button>
+        </div>
+    </header>
+
+    <!-- ═══ Canvas Area ═══ -->
+    <div class="canvas-area">
+        <div class="canvas-container">
+            <canvas id="mainCanvas"></canvas>
+        </div>
+
+        <!-- Drop Zone -->
+        <div class="drop-zone" id="dropZone">
+            <div class="drop-icon">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
+                    <rect x="3" y="3" width="18" height="18" rx="2"/>
+                    <circle cx="8.5" cy="8.5" r="1.5"/>
+                    <path d="m21 15-5-5L5 21"/>
+                </svg>
+            </div>
+            <div class="drop-title">Загрузите изображение чертежа</div>
+            <div class="drop-hint">Перетащите файл сюда или нажмите кнопку</div>
+            <button class="btn btn-primary drop-btn" onclick="document.getElementById('fileInput').click()">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+                Выбрать файл
+            </button>
+            <input type="file" id="fileInput" accept="image/*">
+        </div>
+
+        <!-- Search Progress -->
+        <div class="search-progress" id="searchProgress">
+            <div class="progress-text">Анализ чертежа... 0%</div>
+            <div class="progress-bar">
+                <div class="progress-fill"></div>
+            </div>
+        </div>
+
+        <!-- Zoom Controls -->
+        <div class="zoom-controls">
+            <button class="zoom-btn" onclick="App.zoomOut()" title="Уменьшить">−</button>
+            <div class="zoom-level" id="zoomLevel">100%</div>
+            <button class="zoom-btn" onclick="App.zoomIn()" title="Увеличить">+</button>
+            <button class="zoom-btn" onclick="App.zoomFit()" title="Вписать" style="font-size:12px">⊡</button>
+        </div>
+    </div>
+
+    <!-- ═══ Sidebar ═══ -->
+    <aside class="sidebar">
+        <div class="sidebar-header">
+            <div class="sidebar-title">
+                Элементы
+                <span class="badge" id="countBadge">0</span>
+            </div>
+            <div style="display:flex;gap:4px;align-items:center">
+                <button class="settings-toggle" onclick="document.getElementById('settingsPanel').classList.toggle('visible')">⚙ Настройки</button>
+                <button class="btn btn-danger" onclick="App.clearAll()" style="padding:6px 12px;font-size:12px">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>
+                    Очистить
+                </button>
+            </div>
+        </div>
+
+        <!-- Settings Panel -->
+        <div class="settings-panel" id="settingsPanel">
+            <div class="settings-row">
+                <span class="settings-label">Мин. площадь</span>
+                <input type="range" class="settings-slider" min="20" max="2000" step="10" value="100"
+                       oninput="App.setMinArea(this.value)">
+                <span class="settings-value" id="minAreaValue">100 px²</span>
+            </div>
+            <div class="settings-row">
+                <span class="settings-label">Допуск</span>
+                <input type="range" class="settings-slider" min="0.05" max="0.30" step="0.01" value="0.15"
+                       oninput="App.setTolerance(this.value)">
+                <span class="settings-value" id="tolValue">15%</span>
+            </div>
+            <div class="settings-row">
+                <span class="settings-label">Эрозия</span>
+                <input type="range" class="settings-slider" id="erosionSlider" min="0" max="5" step="1" value="1"
+                       oninput="App.setErosion(this.value)">
+                <span class="settings-value" id="erosionValue">1 px</span>
+            </div>
+            <div class="settings-row">
+                <span class="settings-label">Инверсия</span>
+                <label style="display:flex;align-items:center;gap:6px;cursor:pointer">
+                    <input type="checkbox" id="invertCheck" style="accent-color:var(--primary);width:16px;height:16px">
+                    <span style="font-size:11px;color:var(--text-sec)">Светлые элементы на тёмном фоне</span>
+                </label>
+            </div>
+        </div>
+
+        <div class="element-list" id="elementList">
+            <div class="empty-state">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="9" y1="3" x2="9" y2="21"/><line x1="3" y1="9" x2="21" y2="9"/></svg>
+                <p>Загрузите чертёж и нажмите<br>«Автоопределение»</p>
+            </div>
+        </div>
+
+        <!-- Summary Table -->
+        <div class="summary-section">
+            <div class="summary-header">
+                <div class="summary-title">📊 Сводная таблица</div>
+            </div>
+            <table class="summary-table">
+                <thead>
+                    <tr>
+                        <th>Тип</th>
+                        <th>Ш (см)</th>
+                        <th>В (см)</th>
+                        <th>Кол-во</th>
+                    </tr>
+                </thead>
+                <tbody id="summaryBody">
+                    <tr><td colspan="4" style="text-align:center;color:var(--text-sec);padding:20px">Задайте размеры найденным группам</td></tr>
+                </tbody>
+            </table>
+        </div>
+    </aside>
+</div>
+
+<!-- ═══ Modal: Assign type/size to group ═══ -->
+<div class="modal-overlay" id="modalOverlay">
+    <div class="modal">
+        <div class="modal-title" id="modalTitle">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="16"/><line x1="8" y1="12" x2="16" y2="12"/></svg>
+            Группа элементов
+        </div>
+
+        <!-- Match count info -->
+        <div class="match-count-info" id="matchCountInfo">
+            <div class="match-icon">✓</div>
+            <div>
+                <div class="match-text">Элементов в группе: <span id="matchCount">0</span></div>
+                <div class="match-sub">Размер на чертеже: <span id="groupPixSize">0 × 0 px</span></div>
+            </div>
+        </div>
+
+        <div class="form-group">
+            <label class="form-label">Тип элемента</label>
+            <div class="type-selector">
+                <button class="type-option selected" data-type="wall" onclick="App.selectType(this)">🧱 Стена</button>
+                <button class="type-option" data-type="beam" onclick="App.selectType(this)">📏 Балка</button>
+                <button class="type-option" data-type="column" onclick="App.selectType(this)">🏛️ Колонна</button>
+                <button class="type-option" data-type="lintel" onclick="App.selectType(this)">🔗 Перемычка</button>
+                <button class="type-option" data-type="other" onclick="App.selectType(this)">📦 Другое</button>
+            </div>
+        </div>
+
+        <div class="form-row">
+            <div class="form-group">
+                <label class="form-label">Ширина (см)</label>
+                <input type="number" class="form-input" id="inputWidth" placeholder="напр. 20" step="0.1" min="0"
+                       onkeydown="if(event.key==='Enter'){document.getElementById('inputHeight').focus()}">
+            </div>
+            <div class="form-group">
+                <label class="form-label">Высота (см)</label>
+                <input type="number" class="form-input" id="inputHeight" placeholder="напр. 300" step="0.1" min="0"
+                       onkeydown="if(event.key==='Enter'){App.confirmElement()}">
+            </div>
+        </div>
+
+        <div class="modal-actions">
+            <button class="btn" onclick="App.closeModal()">Отмена</button>
+            <button class="btn btn-primary" onclick="App.confirmElement()">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="20 6 9 17 4 12"/></svg>
+                Применить
+            </button>
+        </div>
+    </div>
+</div>
+
+<!-- Toast -->
+<div class="toast" id="toast"></div>
+
+<!-- SheetJS for Excel export -->
+<script src="https://cdn.sheetjs.com/xlsx-0.20.3/package/dist/xlsx.full.min.js"></script>
+<script src="app.js"></script>
+
+</body>
+</html>
