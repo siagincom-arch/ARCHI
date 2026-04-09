@@ -1,9 +1,7 @@
-// ═══ Archi Element Counter — Improved Auto-Detection ═══
+// ═══ Archi Element Counter — Web Worker + Calibration ═══
 
 const App = (() => {
     // ── State ──
-    let elements = [];
-    let nextId = 1;
     let image = null;
     let canvas, ctx;
     let scale = 1, offsetX = 0, offsetY = 0;
@@ -13,25 +11,35 @@ const App = (() => {
     // ── Detection State ──
     let detectedGroups = [];
     let showDetection = false;
-    let minArea = 100;
-    let maxAreaRatio = 0.15;
+    let minArea = 50;
+    let maxAreaRatio = 0.05;
     let sizeTolerance = 0.15;
-    let erosionRadius = 1;     // morphological erosion to break thin lines
-    let invertBinary = false;   // invert for light-on-dark drawings
+    let erosionRadius = 1;
+    let invertBinary = false;
+    let isDetecting = false;
+
+    // ── Calibration State ──
+    let pxPerCm = 0;       // 0 = not calibrated
+    let calibMode = false;
+    let calibPoints = [];   // [{x, y}, {x, y}] in image coords
+
+    // ── Worker ──
+    let worker = null;
+    let workerReady = false;
 
     const TYPES = {
-        wall:   { label: 'Стена',     emoji: '🧱' },
-        beam:   { label: 'Балка',     emoji: '📏' },
-        column: { label: 'Колонна',   emoji: '🏛️' },
+        wall: { label: 'Стена', emoji: '🧱' },
+        beam: { label: 'Балка', emoji: '📏' },
+        column: { label: 'Колонна', emoji: '🏛️' },
         lintel: { label: 'Перемычка', emoji: '🔗' },
-        other:  { label: 'Другое',    emoji: '📦' }
+        other: { label: 'Другое', emoji: '📦' }
     };
 
     const GROUP_COLORS = [
-        '#7c3aed','#f472b6','#4ade80','#f59e0b','#38bdf8',
-        '#ef4444','#a78bfa','#34d399','#fb923c','#818cf8',
-        '#f87171','#2dd4bf','#c084fc','#fcd34d','#67e8f9',
-        '#fb7185','#86efac','#fde68a'
+        '#7c3aed', '#f472b6', '#4ade80', '#f59e0b', '#38bdf8',
+        '#ef4444', '#a78bfa', '#34d399', '#fb923c', '#818cf8',
+        '#f87171', '#2dd4bf', '#c084fc', '#fcd34d', '#67e8f9',
+        '#fb7185', '#86efac', '#fde68a'
     ];
 
     // ── Init ──
@@ -41,7 +49,70 @@ const App = (() => {
         setupCanvas();
         setupDragDrop();
         setupCanvasEvents();
+        initWorker();
         window.addEventListener('resize', () => { setupCanvas(); draw(); });
+    }
+
+    function initWorker() {
+        worker = new Worker('detection-worker.js?v=' + Date.now());
+        worker.onmessage = onWorkerMessage;
+        worker.onerror = (err) => {
+            console.error('Worker error:', err);
+            showToast('Ошибка Worker: ' + err.message);
+            isDetecting = false;
+            showProgress(false);
+        };
+    }
+
+    function onWorkerMessage(e) {
+        const { type, pct, groups, message } = e.data;
+
+        switch (type) {
+            case 'cv-ready':
+                workerReady = true;
+                document.getElementById('opencvLoading').style.display = 'none';
+                console.log('OpenCV.js ready in Worker');
+                break;
+
+            case 'progress':
+                showProgress(true, pct);
+                break;
+
+            case 'result':
+                isDetecting = false;
+                // Enrich raw groups with UI fields
+                detectedGroups = groups.map((g, i) => ({
+                    ...g,
+                    id: i + 1,
+                    color: GROUP_COLORS[i % GROUP_COLORS.length],
+                    type: 'other',
+                    width: 0,
+                    height: 0,
+                    visible: true
+                }));
+                showDetection = true;
+                draw();
+                renderGroupList();
+                showProgress(false);
+
+                if (detectedGroups.length === 0) {
+                    showToast('Прямоугольники не найдены. Попробуйте изменить настройки.');
+                } else {
+                    const total = detectedGroups.reduce((s, g) => s + g.count, 0);
+                    showToast(`Найдено ${total} прямоугольников в ${detectedGroups.length} группах`);
+                }
+                break;
+
+            case 'error':
+                isDetecting = false;
+                showProgress(false);
+                showToast('Ошибка при анализе: ' + message);
+                break;
+
+            case 'point-analysis':
+                console.log('[ANALYSIS]', message);
+                break;
+        }
     }
 
     function setupCanvas() {
@@ -57,10 +128,10 @@ const App = (() => {
     function setupDragDrop() {
         const dropZone = document.getElementById('dropZone');
         const fileInput = document.getElementById('fileInput');
-        ['dragenter','dragover'].forEach(ev => {
+        ['dragenter', 'dragover'].forEach(ev => {
             dropZone.addEventListener(ev, e => { e.preventDefault(); dropZone.classList.add('dragover'); });
         });
-        ['dragleave','drop'].forEach(ev => {
+        ['dragleave', 'drop'].forEach(ev => {
             dropZone.addEventListener(ev, e => { e.preventDefault(); dropZone.classList.remove('dragover'); });
         });
         dropZone.addEventListener('drop', e => {
@@ -83,8 +154,9 @@ const App = (() => {
                 document.getElementById('dropZone').classList.add('hidden');
                 detectedGroups = [];
                 showDetection = false;
-                elements = [];
-                nextId = 1;
+                pxPerCm = 0;
+                calibPoints = [];
+                updateCalibStatus();
                 renderGroupList();
                 renderSummary();
                 fitImage();
@@ -111,9 +183,53 @@ const App = (() => {
         canvas.addEventListener('mouseup', onMouseUp);
         canvas.addEventListener('wheel', onWheel, { passive: false });
         canvas.addEventListener('contextmenu', e => e.preventDefault());
+        // DEBUG: double-click to analyze pixel at that location
+        canvas.addEventListener('dblclick', (e) => {
+            if (!image || !workerReady) return;
+            const pt = screenToImage(e);
+            const ix = Math.round(pt.x);
+            const iy = Math.round(pt.y);
+            if (ix >= 0 && ix < imgW && iy >= 0 && iy < imgH) {
+                console.log('[CLICK] Image coords: (' + ix + ', ' + iy + ')');
+                // Get image data and send to worker for analysis
+                const tmpCanvas = document.createElement('canvas');
+                tmpCanvas.width = imgW;
+                tmpCanvas.height = imgH;
+                const tmpCtx = tmpCanvas.getContext('2d');
+                tmpCtx.drawImage(image, 0, 0);
+                const imageData = tmpCtx.getImageData(0, 0, imgW, imgH);
+                worker.postMessage({ type: 'analyze-point', payload: { imageData, imgW, imgH, px: ix, py: iy } });
+            }
+        });
+    }
+
+    function screenToImage(e) {
+        const rect = canvas.getBoundingClientRect();
+        const sx = e.clientX - rect.left;
+        const sy = e.clientY - rect.top;
+        return {
+            x: (sx - offsetX) / scale,
+            y: (sy - offsetY) / scale
+        };
     }
 
     function onMouseDown(e) {
+        // Calibration mode — left click places points
+        if (calibMode && e.button === 0 && !e.altKey) {
+            const pt = screenToImage(e);
+            if (pt.x >= 0 && pt.x <= imgW && pt.y >= 0 && pt.y <= imgH) {
+                calibPoints.push(pt);
+                draw();
+                if (calibPoints.length === 2) {
+                    calibMode = false;
+                    canvas.style.cursor = 'crosshair';
+                    promptCalibDistance();
+                }
+            }
+            e.preventDefault();
+            return;
+        }
+
         if (e.button === 1 || e.button === 2 || (e.button === 0 && e.altKey)) {
             isPanning = true;
             panStartX = e.clientX - offsetX;
@@ -129,12 +245,18 @@ const App = (() => {
             offsetY = e.clientY - panStartY;
             draw();
         }
+        // Live calibration line preview
+        if (calibMode && calibPoints.length === 1) {
+            draw();
+            const pt = screenToImage(e);
+            drawCalibLine(calibPoints[0], pt, true);
+        }
     }
 
     function onMouseUp() {
         if (isPanning) {
             isPanning = false;
-            canvas.style.cursor = 'default';
+            canvas.style.cursor = calibMode ? 'crosshair' : 'default';
         }
     }
 
@@ -165,27 +287,23 @@ const App = (() => {
         ctx.scale(scale, scale);
         ctx.drawImage(image, 0, 0, imgW, imgH);
 
-        // Draw detected groups
         if (showDetection && detectedGroups.length > 0) {
             detectedGroups.forEach(group => {
                 if (!group.visible) return;
                 const color = group.color;
 
                 group.boxes.forEach((box, bi) => {
-                    // Rectangle outline
                     ctx.strokeStyle = color;
                     ctx.lineWidth = Math.max(2, 3 / scale);
                     ctx.setLineDash([]);
                     ctx.strokeRect(box.x, box.y, box.w, box.h);
 
-                    // Semi-transparent fill
-                    const r = parseInt(color.slice(1,3),16);
-                    const g = parseInt(color.slice(3,5),16);
-                    const b = parseInt(color.slice(5,7),16);
+                    const r = parseInt(color.slice(1, 3), 16);
+                    const g = parseInt(color.slice(3, 5), 16);
+                    const b = parseInt(color.slice(5, 7), 16);
                     ctx.fillStyle = `rgba(${r},${g},${b},0.12)`;
                     ctx.fillRect(box.x, box.y, box.w, box.h);
 
-                    // Number label
                     const fontSize = Math.max(10, 14 / scale);
                     ctx.font = `bold ${fontSize}px Inter, sans-serif`;
                     const label = String(bi + 1);
@@ -205,12 +323,62 @@ const App = (() => {
             });
         }
 
+        // Draw calibration points/line
+        if (calibPoints.length > 0) {
+            drawCalibLine(calibPoints[0], calibPoints[1] || calibPoints[0], false);
+        }
+
         ctx.restore();
     }
 
-    // ══════════════════════════════════════════
-    // ── IMPROVED AUTO-DETECTION ENGINE ──
-    // ══════════════════════════════════════════
+    function drawCalibLine(p1, p2, isPreview) {
+        // Draw in image coordinate space (already transformed)
+        const lw = Math.max(2, 3 / scale);
+        ctx.strokeStyle = isPreview ? 'rgba(251,191,36,0.6)' : '#fbbf24';
+        ctx.lineWidth = lw;
+        ctx.setLineDash([6 / scale, 4 / scale]);
+        ctx.beginPath();
+        ctx.moveTo(p1.x, p1.y);
+        ctx.moveTo(p1.x, p1.y);
+        ctx.lineTo(p2.x, p2.y);
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        // Endpoints
+        const r = Math.max(4, 6 / scale);
+        [p1, p2].forEach(p => {
+            ctx.beginPath();
+            ctx.arc(p.x, p.y, r, 0, Math.PI * 2);
+            ctx.fillStyle = '#fbbf24';
+            ctx.fill();
+            ctx.strokeStyle = '#fff';
+            ctx.lineWidth = Math.max(1, 2 / scale);
+            ctx.stroke();
+        });
+
+        // Length label
+        if (pxPerCm > 0 && !isPreview) {
+            const dist = Math.hypot(p2.x - p1.x, p2.y - p1.y);
+            const cmVal = (dist / pxPerCm).toFixed(1);
+            const midX = (p1.x + p2.x) / 2;
+            const midY = (p1.y + p2.y) / 2;
+            const fontSize = Math.max(12, 16 / scale);
+            ctx.font = `bold ${fontSize}px Inter, sans-serif`;
+            const text = `${cmVal} см`;
+            const tw = ctx.measureText(text).width;
+            const pad = 4 / scale;
+            ctx.fillStyle = 'rgba(0,0,0,0.7)';
+            ctx.beginPath();
+            ctx.roundRect(midX - tw / 2 - pad, midY - fontSize / 2 - pad, tw + pad * 2, fontSize + pad * 2, 4 / scale);
+            ctx.fill();
+            ctx.fillStyle = '#fbbf24';
+            ctx.fillText(text, midX - tw / 2, midY + fontSize / 3);
+        }
+    }
+
+    // ══════════════════════════════════════
+    // ── DETECTION (via Web Worker) ──
+    // ══════════════════════════════════════
 
     function runAutoDetect() {
         if (!image) {
@@ -218,307 +386,136 @@ const App = (() => {
             return;
         }
 
+        if (!workerReady) {
+            showToast('OpenCV.js ещё загружается, подождите...');
+            return;
+        }
+
+        if (isDetecting) {
+            cancelDetection();
+            return;
+        }
+
+        isDetecting = true;
         showProgress(true, 0);
         detectedGroups = [];
         showDetection = false;
 
-        // Read current settings
         erosionRadius = parseInt(document.getElementById('erosionSlider')?.value || 1);
         invertBinary = document.getElementById('invertCheck')?.checked || false;
 
-        setTimeout(() => {
-            try {
-                const result = detectContours();
-                detectedGroups = result;
-                showDetection = true;
-                draw();
-                renderGroupList();
-                showProgress(false);
-
-                if (detectedGroups.length === 0) {
-                    showToast('Элементы не найдены. Попробуйте изменить настройки (эрозия, инверсия, мин. площадь).');
-                } else {
-                    const totalElements = detectedGroups.reduce((s, g) => s + g.count, 0);
-                    showToast(`Найдено ${totalElements} элементов в ${detectedGroups.length} группах`);
-                }
-            } catch (err) {
-                console.error('Detection error:', err);
-                showProgress(false);
-                showToast('Ошибка при анализе: ' + err.message);
-            }
-        }, 50);
-    }
-
-    function detectContours() {
-        // 1. Get pixel data
+        // Get image data to send to worker
         const offCanvas = document.createElement('canvas');
         offCanvas.width = imgW;
         offCanvas.height = imgH;
         const offCtx = offCanvas.getContext('2d');
         offCtx.drawImage(image, 0, 0);
         const imageData = offCtx.getImageData(0, 0, imgW, imgH);
-        const data = imageData.data;
-        const W = imgW, H = imgH;
 
-        showProgress(true, 5);
-
-        // 2. Grayscale
-        const gray = new Uint8Array(W * H);
-        for (let i = 0; i < W * H; i++) {
-            const off = i * 4;
-            gray[i] = Math.round(data[off] * 0.299 + data[off+1] * 0.587 + data[off+2] * 0.114);
-        }
-
-        showProgress(true, 10);
-
-        // 3. Adaptive threshold (block-based for better local contrast)
-        const binary = adaptiveThreshold(gray, W, H);
-
-        showProgress(true, 25);
-
-        // 4. Optionally invert
-        if (invertBinary) {
-            for (let i = 0; i < W * H; i++) binary[i] = binary[i] ? 0 : 1;
-        }
-
-        // 5. Morphological erosion to break thin connecting lines
-        let processed = binary;
-        if (erosionRadius > 0) {
-            processed = erode(binary, W, H, erosionRadius);
-            showProgress(true, 35);
-            // Then dilate back to restore element sizes (opening operation)
-            processed = dilate(processed, W, H, erosionRadius);
-        }
-
-        showProgress(true, 45);
-
-        // 6. Connected component labeling
-        const { labels, count } = connectedComponents(processed, W, H);
-
-        showProgress(true, 60);
-
-        // 7. Bounding boxes
-        const components = {};
-        for (let y = 0; y < H; y++) {
-            for (let x = 0; x < W; x++) {
-                const lbl = labels[y * W + x];
-                if (lbl === 0) continue;
-                if (!components[lbl]) {
-                    components[lbl] = { minX: x, minY: y, maxX: x, maxY: y, area: 0 };
-                }
-                const c = components[lbl];
-                if (x < c.minX) c.minX = x;
-                if (y < c.minY) c.minY = y;
-                if (x > c.maxX) c.maxX = x;
-                if (y > c.maxY) c.maxY = y;
-                c.area++;
+        worker.postMessage({
+            type: 'detect',
+            payload: {
+                imageData,
+                imgW,
+                imgH,
+                minArea,
+                maxAreaRatio,
+                sizeTolerance,
+                erosionRadius,
+                invertBinary
             }
-        }
-
-        showProgress(true, 75);
-
-        // 8. Filter
-        const maxArea = W * H * maxAreaRatio;
-        const allBoxes = [];
-
-        for (const lbl in components) {
-            const c = components[lbl];
-            const bw = c.maxX - c.minX + 1;
-            const bh = c.maxY - c.minY + 1;
-            
-            if (c.area < minArea) continue;
-            if (c.area > maxArea) continue;
-            if (bw < 4 || bh < 4) continue;
-
-            // Skip very elongated shapes (lines)
-            const aspect = Math.max(bw, bh) / Math.min(bw, bh);
-            if (aspect > 15) continue;
-
-            // Fill ratio: how much of the bounding box is filled
-            const fillRatio = c.area / (bw * bh);
-            // Skip very sparse components (noise)
-            if (fillRatio < 0.05) continue;
-
-            allBoxes.push({ x: c.minX, y: c.minY, w: bw, h: bh, area: c.area, fill: fillRatio });
-        }
-
-        showProgress(true, 85);
-
-        // 9. Group by similar size
-        const groups = [];
-        const assigned = new Set();
-        allBoxes.sort((a, b) => a.w * a.h - b.w * b.h);
-
-        for (let i = 0; i < allBoxes.length; i++) {
-            if (assigned.has(i)) continue;
-            const group = { boxes: [allBoxes[i]] };
-            assigned.add(i);
-
-            for (let j = i + 1; j < allBoxes.length; j++) {
-                if (assigned.has(j)) continue;
-                if (sizesMatch(allBoxes[i], allBoxes[j], sizeTolerance)) {
-                    group.boxes.push(allBoxes[j]);
-                    assigned.add(j);
-                }
-            }
-
-            // Include even single-element groups now (user requested finding ALL elements)
-            const avgW = Math.round(group.boxes.reduce((s, b) => s + b.w, 0) / group.boxes.length);
-            const avgH = Math.round(group.boxes.reduce((s, b) => s + b.h, 0) / group.boxes.length);
-            groups.push({
-                id: groups.length + 1,
-                color: GROUP_COLORS[groups.length % GROUP_COLORS.length],
-                boxes: group.boxes,
-                pixW: avgW,
-                pixH: avgH,
-                count: group.boxes.length,
-                type: 'other',
-                width: 0,
-                height: 0,
-                visible: true
-            });
-        }
-
-        // Sort: groups with more elements first
-        groups.sort((a, b) => b.count - a.count);
-        groups.forEach((g, i) => {
-            g.id = i + 1;
-            g.color = GROUP_COLORS[i % GROUP_COLORS.length];
         });
-
-        showProgress(true, 100);
-        return groups;
     }
 
-    // ── Adaptive Threshold (local mean) ──
-    function adaptiveThreshold(gray, W, H) {
-        const blockSize = Math.max(15, Math.round(Math.min(W, H) / 40) | 1);
-        const C = 8; // constant subtracted from mean
-        const binary = new Uint8Array(W * H);
-
-        // Build integral image for fast mean
-        const integral = new Float64Array((W + 1) * (H + 1));
-        for (let y = 0; y < H; y++) {
-            let rowSum = 0;
-            for (let x = 0; x < W; x++) {
-                rowSum += gray[y * W + x];
-                integral[(y + 1) * (W + 1) + (x + 1)] = rowSum + integral[y * (W + 1) + (x + 1)];
-            }
-        }
-
-        const half = blockSize >> 1;
-        for (let y = 0; y < H; y++) {
-            for (let x = 0; x < W; x++) {
-                const y1 = Math.max(0, y - half);
-                const y2 = Math.min(H - 1, y + half);
-                const x1 = Math.max(0, x - half);
-                const x2 = Math.min(W - 1, x + half);
-                const area = (y2 - y1 + 1) * (x2 - x1 + 1);
-
-                const sum = integral[(y2 + 1) * (W + 1) + (x2 + 1)]
-                          - integral[y1 * (W + 1) + (x2 + 1)]
-                          - integral[(y2 + 1) * (W + 1) + x1]
-                          + integral[y1 * (W + 1) + x1];
-                const localMean = sum / area;
-
-                binary[y * W + x] = gray[y * W + x] < (localMean - C) ? 1 : 0;
-            }
-        }
-        return binary;
+    function cancelDetection() {
+        if (!isDetecting) return;
+        // Terminate and recreate worker
+        worker.terminate();
+        initWorker();
+        isDetecting = false;
+        showProgress(false);
+        showToast('Анализ отменён');
     }
 
-    // ── Morphological Operations ──
-    function erode(binary, W, H, radius) {
-        const out = new Uint8Array(W * H);
-        for (let y = radius; y < H - radius; y++) {
-            for (let x = radius; x < W - radius; x++) {
-                let allSet = true;
-                outer:
-                for (let dy = -radius; dy <= radius; dy++) {
-                    for (let dx = -radius; dx <= radius; dx++) {
-                        if (binary[(y + dy) * W + (x + dx)] === 0) {
-                            allSet = false;
-                            break outer;
-                        }
-                    }
-                }
-                out[y * W + x] = allSet ? 1 : 0;
-            }
+    // ══════════════════════════════════
+    // ── CALIBRATION ──
+    // ══════════════════════════════════
+
+    function startCalibration() {
+        if (!image) {
+            showToast('Сначала загрузите чертёж');
+            return;
         }
-        return out;
+        calibMode = true;
+        calibPoints = [];
+        pxPerCm = 0;
+        canvas.style.cursor = 'crosshair';
+        updateCalibStatus();
+        draw();
+        showToast('Кликните на две точки с известным расстоянием');
     }
 
-    function dilate(binary, W, H, radius) {
-        const out = new Uint8Array(W * H);
-        for (let y = radius; y < H - radius; y++) {
-            for (let x = radius; x < W - radius; x++) {
-                let anySet = false;
-                outer:
-                for (let dy = -radius; dy <= radius; dy++) {
-                    for (let dx = -radius; dx <= radius; dx++) {
-                        if (binary[(y + dy) * W + (x + dx)] === 1) {
-                            anySet = true;
-                            break outer;
-                        }
-                    }
-                }
-                out[y * W + x] = anySet ? 1 : 0;
-            }
-        }
-        return out;
+    function cancelCalibration() {
+        calibMode = false;
+        calibPoints = [];
+        canvas.style.cursor = 'default';
+        updateCalibStatus();
+        draw();
     }
 
-    // ── Connected Components (Union-Find) ──
-    function connectedComponents(binary, W, H) {
-        const labels = new Int32Array(W * H);
-        let nextLabel = 1;
-        const parent = [0];
+    function promptCalibDistance() {
+        const dist = Math.hypot(
+            calibPoints[1].x - calibPoints[0].x,
+            calibPoints[1].y - calibPoints[0].y
+        );
 
-        function find(x) {
-            while (parent[x] !== x) { parent[x] = parent[parent[x]]; x = parent[x]; }
-            return x;
-        }
-        function unite(a, b) {
-            a = find(a); b = find(b);
-            if (a !== b) parent[Math.max(a, b)] = Math.min(a, b);
-        }
-
-        for (let y = 0; y < H; y++) {
-            for (let x = 0; x < W; x++) {
-                const idx = y * W + x;
-                if (binary[idx] === 0) continue;
-
-                const left = x > 0 ? labels[idx - 1] : 0;
-                const up = y > 0 ? labels[idx - W] : 0;
-
-                if (left === 0 && up === 0) {
-                    labels[idx] = nextLabel;
-                    parent.push(nextLabel);
-                    nextLabel++;
-                } else if (left !== 0 && up === 0) {
-                    labels[idx] = left;
-                } else if (left === 0 && up !== 0) {
-                    labels[idx] = up;
-                } else {
-                    labels[idx] = Math.min(left, up);
-                    if (left !== up) unite(left, up);
-                }
-            }
-        }
-
-        for (let i = 0; i < W * H; i++) {
-            if (labels[i] > 0) labels[i] = find(labels[i]);
-        }
-
-        return { labels, count: nextLabel - 1 };
+        // Show calibration modal
+        const modal = document.getElementById('calibModal');
+        document.getElementById('calibPixDist').textContent = Math.round(dist) + ' px';
+        document.getElementById('calibInput').value = '';
+        modal.classList.add('active');
+        setTimeout(() => document.getElementById('calibInput').focus(), 100);
     }
 
-    function sizesMatch(a, b, tol) {
-        const wR = Math.abs(a.w - b.w) / Math.max(a.w, b.w);
-        const hR = Math.abs(a.h - b.h) / Math.max(a.h, b.h);
-        const wR2 = Math.abs(a.w - b.h) / Math.max(a.w, b.h);
-        const hR2 = Math.abs(a.h - b.w) / Math.max(a.h, b.w);
-        return (wR <= tol && hR <= tol) || (wR2 <= tol && hR2 <= tol);
+    function confirmCalibration() {
+        const val = parseFloat(document.getElementById('calibInput').value);
+        if (!val || val <= 0) {
+            document.getElementById('calibInput').style.borderColor = '#ef4444';
+            setTimeout(() => document.getElementById('calibInput').style.borderColor = '', 800);
+            return;
+        }
+
+        const dist = Math.hypot(
+            calibPoints[1].x - calibPoints[0].x,
+            calibPoints[1].y - calibPoints[0].y
+        );
+        pxPerCm = dist / val;
+        document.getElementById('calibModal').classList.remove('active');
+        updateCalibStatus();
+        draw();
+        showToast(`Масштаб: ${pxPerCm.toFixed(1)} px/см — размеры будут рассчитаны автоматически`);
+    }
+
+    function closeCalibModal() {
+        document.getElementById('calibModal').classList.remove('active');
+        calibPoints = [];
+        updateCalibStatus();
+        draw();
+    }
+
+    function updateCalibStatus() {
+        const el = document.getElementById('calibStatus');
+        if (!el) return;
+        if (pxPerCm > 0) {
+            el.textContent = `${pxPerCm.toFixed(1)} px/см`;
+            el.classList.add('calibrated');
+        } else if (calibMode) {
+            el.textContent = `${calibPoints.length}/2 точек`;
+            el.classList.remove('calibrated');
+        } else {
+            el.textContent = 'не задан';
+            el.classList.remove('calibrated');
+        }
     }
 
     // ── Progress & Toast ──
@@ -564,14 +561,14 @@ const App = (() => {
                     <div class="group-color" style="background:${g.color}"></div>
                     <div class="group-info">
                         <div class="group-title">Группа ${g.id} <span style="font-weight:400;color:var(--text-sec);font-size:11px">${g.count > 1 ? '(одинаковые)' : '(уникальный)'}</span></div>
-                        <div class="group-dims">${g.pixW} × ${g.pixH} px — ${g.count} шт.</div>
+                        <div class="group-dims">${g.pixW} × ${g.pixH} px${pxPerCm > 0 ? ` ≈ ${(g.pixW / pxPerCm).toFixed(1)}×${(g.pixH / pxPerCm).toFixed(1)} см` : ''} — ${g.count} шт.</div>
                     </div>
                     <div class="group-count">${g.count}</div>
                     <button class="group-toggle ${g.visible ? 'on' : ''}" onclick="App.toggleGroupVisibility(${g.id})" title="Показать/скрыть">
                         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                            ${g.visible 
-                                ? '<path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8S1 12 1 12z"/><circle cx="12" cy="12" r="3"/>'
-                                : '<path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94"/><line x1="1" y1="1" x2="23" y2="23"/>'}
+                            ${g.visible
+                ? '<path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8S1 12 1 12z"/><circle cx="12" cy="12" r="3"/>'
+                : '<path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94"/><line x1="1" y1="1" x2="23" y2="23"/>'}
                         </svg>
                     </button>
                 </div>
@@ -606,8 +603,15 @@ const App = (() => {
 
         document.querySelectorAll('.type-option').forEach(btn => btn.classList.remove('selected'));
         document.querySelector(`.type-option[data-type="${g.type || 'other'}"]`).classList.add('selected');
-        document.getElementById('inputWidth').value = g.width || '';
-        document.getElementById('inputHeight').value = g.height || '';
+
+        // Auto-fill dimensions from calibration if available
+        if (pxPerCm > 0 && g.width === 0) {
+            document.getElementById('inputWidth').value = (g.pixW / pxPerCm).toFixed(1);
+            document.getElementById('inputHeight').value = (g.pixH / pxPerCm).toFixed(1);
+        } else {
+            document.getElementById('inputWidth').value = g.width || '';
+            document.getElementById('inputHeight').value = g.height || '';
+        }
 
         document.getElementById('modalOverlay').classList.add('active');
         setTimeout(() => document.getElementById('inputWidth').focus(), 100);
@@ -683,12 +687,14 @@ const App = (() => {
     }
 
     function clearAll() {
-        if (detectedGroups.length === 0) return;
+        if (detectedGroups.length === 0 && pxPerCm === 0) return;
         if (!confirm('Очистить все данные?')) return;
         detectedGroups = [];
         showDetection = false;
-        elements = [];
-        nextId = 1;
+        pxPerCm = 0;
+        calibPoints = [];
+        calibMode = false;
+        updateCalibStatus();
         renderGroupList();
         renderSummary();
         draw();
@@ -759,7 +765,8 @@ const App = (() => {
         init, closeModal, selectType, confirmElement, clearAll,
         exportExcel, zoomIn, zoomOut, zoomFit, loadNewImage,
         runAutoDetect, toggleGroupVisibility, openGroupModal,
-        setMinArea, setTolerance, setErosion
+        setMinArea, setTolerance, setErosion,
+        startCalibration, cancelCalibration, confirmCalibration, closeCalibModal
     };
 })();
 

@@ -21,6 +21,10 @@
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="m21 15-5-5L5 21"/></svg>
                 Загрузить чертёж
             </button>
+            <button class="btn btn-calib" onclick="App.startCalibration()">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M2 12h4m12 0h4M12 2v4m0 12v4"/><circle cx="12" cy="12" r="3"/><circle cx="12" cy="12" r="8" stroke-dasharray="4 3"/></svg>
+                Масштаб <span class="calib-status" id="calibStatus">не задан</span>
+            </button>
             <button class="btn btn-primary" onclick="App.runAutoDetect()">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/><line x1="8" y1="11" x2="14" y2="11"/><line x1="11" y1="8" x2="11" y2="14"/></svg>
                 Автоопределение
@@ -198,8 +202,45 @@
     </div>
 </div>
 
+<!-- ═══ Modal: Calibration ═══ -->
+<div class="modal-overlay" id="calibModal">
+    <div class="modal">
+        <div class="modal-title">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M2 12h4m12 0h4M12 2v4m0 12v4"/><circle cx="12" cy="12" r="3"/></svg>
+            Калибровка масштаба
+        </div>
+        <div class="match-count-info" style="display:flex">
+            <div class="match-icon" style="background:linear-gradient(135deg,#d97706,#fbbf24)">📏</div>
+            <div>
+                <div class="match-text" style="color:#fbbf24">Расстояние на чертеже</div>
+                <div class="match-sub" id="calibPixDist">0 px</div>
+            </div>
+        </div>
+        <div class="form-group">
+            <label class="form-label">Реальное расстояние (см)</label>
+            <input type="number" class="form-input" id="calibInput" placeholder="напр. 100" step="0.1" min="0"
+                   onkeydown="if(event.key==='Enter'){App.confirmCalibration()}">
+        </div>
+        <div class="modal-actions">
+            <button class="btn" onclick="App.closeCalibModal()">Отмена</button>
+            <button class="btn btn-primary" onclick="App.confirmCalibration()">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="20 6 9 17 4 12"/></svg>
+                Применить
+            </button>
+        </div>
+    </div>
+</div>
+
 <!-- Toast -->
 <div class="toast" id="toast"></div>
+
+<!-- OpenCV Loading Overlay -->
+<div id="opencvLoading" style="display:none;position:fixed;bottom:20px;left:20px;background:rgba(124,58,237,0.95);color:#fff;padding:10px 20px;border-radius:8px;font-size:13px;z-index:9999;font-family:Inter,sans-serif;backdrop-filter:blur(8px);box-shadow:0 4px 20px rgba(0,0,0,0.3)">
+    ⏳ Загрузка OpenCV.js...
+</div>
+
+<!-- OpenCV loads in Web Worker — show loading indicator -->
+<script>document.getElementById('opencvLoading').style.display = 'block';</script>
 
 <!-- SheetJS for Excel export -->
 <script src="https://cdn.sheetjs.com/xlsx-0.20.3/package/dist/xlsx.full.min.js"></script>
